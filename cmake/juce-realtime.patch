@@ -1,0 +1,1070 @@
+diff --git a/extras/Build/CMake/JUCEUtils.cmake b/extras/Build/CMake/JUCEUtils.cmake
+index f7bb83f..ba9947e 100644
+--- a/extras/Build/CMake/JUCEUtils.cmake
++++ b/extras/Build/CMake/JUCEUtils.cmake
+@@ -872,17 +872,16 @@ function(_juce_add_resources_rc source_target dest_target)
+         get_target_property(input_info_file ${source_target} JUCE_INFO_FILE)
+ 
+         get_target_property(generated_icon ${source_target} JUCE_ICON_FILE)
+-        set(dependency)
+-
++        set(dependency "${input_info_file}")
+         if(generated_icon)
+-            set(dependency DEPENDS "${generated_icon}")
++            list(APPEND dependency "${generated_icon}")
+         endif()
+ 
+         set(resource_rc_file "${juce_library_code}/${source_target}_resources.rc")
+ 
+         add_custom_command(OUTPUT "${resource_rc_file}"
+             COMMAND juce::juceaide rcfile "${input_info_file}" "${resource_rc_file}"
+-            ${dependency}
++            DEPENDS ${dependency}
+             VERBATIM)
+ 
+         add_library(${source_target}_rc_lib OBJECT ${resource_rc_file})
+diff --git a/modules/juce_audio_devices/native/juce_ASIO_windows.cpp b/modules/juce_audio_devices/native/juce_ASIO_windows.cpp
+index 52a160c..1a7061e 100644
+--- a/modules/juce_audio_devices/native/juce_ASIO_windows.cpp
++++ b/modules/juce_audio_devices/native/juce_ASIO_windows.cpp
+@@ -316,7 +316,7 @@ private:
+ //==============================================================================
+ constexpr int maxNumASIODevices = 16;
+ class ASIOAudioIODevice;
+-static ASIOAudioIODevice* currentASIODev[maxNumASIODevices] = {};
++static std::atomic<ASIOAudioIODevice*> currentASIODev[maxNumASIODevices] {};
+ 
+ extern HWND juce_messageWindowHandle;
+ 
+@@ -422,8 +422,6 @@ public:
+                 return openingError;
+         }
+ 
+-        isStarted = false;
+-
+         auto err = asioObject->getChannels (&totalNumInputChans, &totalNumOutputChans);
+         jassert (err == ASE_OK);
+ 
+@@ -459,30 +457,11 @@ public:
+         err = asioObject->getChannels (&totalNumInputChans, &totalNumOutputChans);
+         jassert (err == ASE_OK);
+ 
+-        if (asioObject->future (kAsioCanReportOverload, nullptr) != ASE_OK)
+-            xruns = -1;
++        xruns = asioObject->future (kAsioCanReportOverload, nullptr) == ASE_OK ? 0 : -1;
+ 
+         inBuffers.calloc (totalNumInputChans + 8);
+         outBuffers.calloc (totalNumOutputChans + 8);
+ 
+-        if (needToReset)
+-        {
+-            JUCE_ASIO_LOG (" Resetting");
+-
+-            if (! removeCurrentDriver())
+-                JUCE_ASIO_LOG ("** Driver crashed while being closed");
+-
+-            loadDriver();
+-            String initError = initDriver();
+-
+-            if (initError.isNotEmpty())
+-                JUCE_ASIO_LOG ("ASIOInit: " + initError);
+-
+-            setSampleRate (getSampleRate());
+-
+-            needToReset = false;
+-        }
+-
+         auto totalBuffers = resetBuffers (inputChannels, outputChannels);
+ 
+         setCallbackFunctions();
+@@ -569,34 +548,8 @@ public:
+             refreshBufferSizes();
+             deviceIsOpen = true;
+ 
+-            JUCE_ASIO_LOG ("starting");
+-            calledback = false;
+-            err = asioObject->start();
+-
+-            if (err != 0)
+-            {
+-                deviceIsOpen = false;
+-                JUCE_ASIO_LOG ("stop on failure");
+-                Thread::sleep (10);
+-                asioObject->stop();
+-                error = "Can't start device";
+-                Thread::sleep (10);
+-            }
+-            else
+-            {
+-                int count = 300;
+-                while (--count > 0 && ! calledback)
+-                    Thread::sleep (10);
+-
+-                isStarted = true;
+-
+-                if (! calledback)
+-                {
+-                    error = "Device didn't start correctly";
+-                    JUCE_ASIO_LOG ("no callbacks - stopping");
+-                    asioObject->stop();
+-                }
+-            }
++            resetPending.store (false);
++            startTimer (100);
+         }
+         else
+         {
+@@ -608,8 +561,6 @@ public:
+             JUCE_ASIO_LOG_ERROR (error, err);
+             disposeBuffers();
+ 
+-            Thread::sleep (20);
+-            isStarted = false;
+             deviceIsOpen = false;
+ 
+             auto errorCopy = error;
+@@ -617,7 +568,6 @@ public:
+             error = errorCopy;
+         }
+ 
+-        needToReset = false;
+         return error;
+     }
+ 
+@@ -629,23 +579,8 @@ public:
+ 
+         if (asioObject != nullptr && deviceIsOpen)
+         {
+-            const ScopedLock sl (callbackLock);
+-
+             deviceIsOpen = false;
+-            isStarted = false;
+-            needToReset = false;
+-
+-            JUCE_ASIO_LOG ("stopping");
+-
+-            if (asioObject != nullptr)
+-            {
+-                Thread::sleep (20);
+-                asioObject->stop();
+-                Thread::sleep (10);
+-                disposeBuffers();
+-            }
+-
+-            Thread::sleep (10);
++            disposeBuffers();
+         }
+     }
+ 
+@@ -664,26 +599,47 @@ public:
+ 
+     void start (AudioIODeviceCallback* callback) override
+     {
+-        if (callback != nullptr)
++        if (callback == nullptr || ! deviceIsOpen || currentCallback != nullptr)
++            return;
++
++        error.clear();
++        callback->audioDeviceAboutToStart (this);
++        currentCallback = callback;
++        calledback.store (false);
++        callbackGate.store (0);
++
++        if (asioObject->start() == ASE_OK)
+         {
+-            callback->audioDeviceAboutToStart (this);
++            for (int remaining = 300; remaining > 0 && ! calledback.load(); --remaining)
++                Thread::sleep (10);
++
++            if (calledback.load())
++                return;
+ 
+-            const ScopedLock sl (callbackLock);
+-            currentCallback = callback;
++            error = "ASIO driver did not deliver a buffer";
+         }
++        else
++        {
++            error = "ASIO driver could not start";
++        }
++
++        stop();
+     }
+ 
+     void stop() override
+     {
+-        auto* lastCallback = currentCallback;
+-
+-        {
+-            const ScopedLock sl (callbackLock);
+-            currentCallback = nullptr;
+-        }
+-
+-        if (lastCallback != nullptr)
+-            lastCallback->audioDeviceStopped();
++        if (currentCallback == nullptr)
++            return;
++
++        // Admission and in-flight state share one atomic. Once the stop bit
++        // is set, a late callback cannot enter or access any stream resources.
++        callbackGate.fetch_or (callbackClosed);
++        while ((callbackGate.load() & callbackActive) != 0)
++            Thread::sleep (1);
++
++        asioObject->stop();
++        auto* previous = std::exchange (currentCallback, nullptr);
++        previous->audioDeviceStopped();
+     }
+ 
+     String getLastError() override           { return error; }
+@@ -717,33 +673,17 @@ public:
+ 
+     void resetRequest() noexcept
+     {
+-        startTimer (500);
++        resetPending.store (true);
+     }
+ 
+     void timerCallback() override
+     {
+-        if (! insideControlPanelModalLoop)
++        // The host will validate and prepare the new geometry on its next Start.
++        if (! insideControlPanelModalLoop && resetPending.exchange (false))
+         {
+-            stopTimer();
+-            JUCE_ASIO_LOG ("restart request!");
+-
+-            auto* oldCallback = currentCallback;
+             close();
+-            needToReset = true;
+-            open (BigInteger (currentChansIn), BigInteger (currentChansOut),
+-                  currentSampleRate, currentBlockSizeSamples);
+-
+-            reloadChannelNames();
+-
+-            if (oldCallback != nullptr)
+-                start (oldCallback);
+-
+             sendASIODeviceChangeToListeners (owner);
+         }
+-        else
+-        {
+-            startTimer (100);
+-        }
+     }
+ 
+ private:
+@@ -770,7 +710,11 @@ private:
+     double currentSampleRate = 0;
+     BigInteger currentChansOut, currentChansIn;
+     AudioIODeviceCallback* currentCallback = {};
+-    CriticalSection callbackLock;
++    static constexpr unsigned callbackActive = 1;
++    static constexpr unsigned callbackClosed = 2;
++    static_assert (std::atomic<unsigned>::is_always_lock_free);
++    std::atomic<unsigned> callbackGate { callbackClosed };
++    std::atomic<bool> resetPending { false };
+ 
+     HeapBlock<ASIOBufferInfo> bufferInfos;
+     HeapBlock<float*> inBuffers, outBuffers;
+@@ -778,12 +722,12 @@ private:
+     HeapBlock<ASIOSampleFormat> inputFormat, outputFormat;
+     int numActiveInputChans = 0, numActiveOutputChans = 0;
+ 
+-    bool deviceIsOpen = false, isStarted = false, buffersCreated = false;
++    bool deviceIsOpen = false, buffersCreated = false;
+     std::atomic<bool> calledback { false };
+-    bool postOutput = true, needToReset = false;
++    bool postOutput = true;
+     bool insideControlPanelModalLoop = false;
+     bool shouldUsePreferredSize = false;
+-    int xruns = 0;
++    std::atomic<int> xruns { 0 };
+ 
+     //==============================================================================
+     static String convertASIOString (char* text, int length)
+@@ -1035,76 +979,6 @@ private:
+             JUCE_ASIO_LOG ("Latencies: in = " + String ((int) inputLatency) + ", out = " + String ((int) outputLatency));
+     }
+ 
+-    void createDummyBuffers (long preferredSize)
+-    {
+-        numActiveInputChans = 0;
+-        numActiveOutputChans = 0;
+-
+-        auto* info = bufferInfos.get();
+-        int numChans = 0;
+-
+-        for (int i = 0; i < jmin (2, (int) totalNumInputChans); ++i)
+-        {
+-            info->isInput = 1;
+-            info->channelNum = i;
+-            info->buffers[0] = info->buffers[1] = nullptr;
+-            ++info;
+-            ++numChans;
+-        }
+-
+-        const int outputBufferIndex = numChans;
+-
+-        for (int i = 0; i < jmin (2, (int) totalNumOutputChans); ++i)
+-        {
+-            info->isInput = 0;
+-            info->channelNum = i;
+-            info->buffers[0] = info->buffers[1] = nullptr;
+-            ++info;
+-            ++numChans;
+-        }
+-
+-        setCallbackFunctions();
+-
+-        JUCE_ASIO_LOG ("creating buffers (dummy): " + String (numChans) + ", " + String ((int) preferredSize));
+-
+-        if (preferredSize > 0)
+-        {
+-            auto err = asioObject->createBuffers (bufferInfos, numChans, preferredSize, &callbacks);
+-            JUCE_ASIO_LOG_ERROR ("dummy buffers", err);
+-        }
+-
+-        long newInps = 0, newOuts = 0;
+-        asioObject->getChannels (&newInps, &newOuts);
+-
+-        if (totalNumInputChans != newInps || totalNumOutputChans != newOuts)
+-        {
+-            totalNumInputChans = newInps;
+-            totalNumOutputChans = newOuts;
+-
+-            JUCE_ASIO_LOG (String ((int) totalNumInputChans) + " in; " + String ((int) totalNumOutputChans) + " out");
+-        }
+-
+-        updateSampleRates();
+-        reloadChannelNames();
+-
+-        for (int i = 0; i < totalNumOutputChans; ++i)
+-        {
+-            ASIOChannelInfo channelInfo = {};
+-            channelInfo.channel = i;
+-            channelInfo.isInput = 0;
+-            asioObject->getChannelInfo (&channelInfo);
+-
+-            outputFormat[i] = ASIOSampleFormat (channelInfo.type);
+-
+-            if (i < 2)
+-            {
+-                // clear the channels that are used with the dummy stuff
+-                outputFormat[i].clear (bufferInfos[outputBufferIndex + i].buffers[0], preferredBufferSize);
+-                outputFormat[i].clear (bufferInfos[outputBufferIndex + i].buffers[1], preferredBufferSize);
+-            }
+-        }
+-    }
+-
+     bool removeCurrentDriver()
+     {
+         bool releasedOK = true;
+@@ -1207,7 +1081,6 @@ private:
+         // open the device and get its info
+         JUCE_ASIO_LOG ("opening device: " + getName());
+ 
+-        needToReset = false;
+         outputChannelNames.clear();
+         inputChannelNames.clear();
+         bufferSizes.clear();
+@@ -1267,17 +1140,9 @@ private:
+                             JUCE_ASIO_LOG ("outputReady true");
+ 
+                         updateSampleRates();
+-                        readLatencies();                          // doing these steps because cubase does so at this stage
+-                        createDummyBuffers (preferredBufferSize); // in initialisation, and some devices fail if we don't
++                        // Probing a device must not start it or activate outputs.
++                        reloadChannelNames();
+                         readLatencies();
+-
+-                        // start and stop because cubase does it
+-                        err = asioObject->start();
+-                        // ignore an error here, as it might start later after setting other stuff up
+-                        JUCE_ASIO_LOG_ERROR ("start", err);
+-
+-                        Thread::sleep (80);
+-                        asioObject->stop();
+                     }
+                     else
+                     {
+@@ -1309,7 +1174,6 @@ private:
+         }
+ 
+         deviceIsOpen = false;
+-        needToReset = false;
+         stopTimer();
+         return error;
+     }
+@@ -1326,29 +1190,26 @@ private:
+     //==============================================================================
+     void JUCE_ASIOCALLBACK callback (long index)
+     {
+-        if (isStarted)
+-        {
+-            processBuffer (index);
+-        }
+-        else
+-        {
+-            if (postOutput && (asioObject != nullptr))
+-                asioObject->outputReady();
+-        }
++        if (index != 0 && index != 1)
++            return;
+ 
+-        calledback = true;
++        unsigned expected = 0;
++        if (! callbackGate.compare_exchange_strong (expected, callbackActive))
++            return;
++
++        processBuffer (index);
++        calledback.store (true);
++        callbackGate.fetch_and (~callbackActive);
+     }
+ 
+     void processBuffer (long bufferIndex)
+     {
+-        const ScopedLock sl (callbackLock);
+-
+         if (bufferIndex >= 0)
+         {
+             auto* infos = bufferInfos.get();
+             auto samps = currentBlockSizeSamples;
+ 
+-            if (currentCallback != nullptr)
++            if (! resetPending.load() && currentCallback != nullptr)
+             {
+                 for (int i = 0; i < numActiveInputChans; ++i)
+                 {
+@@ -1390,15 +1251,20 @@ private:
+                     return 1;
+                 break;
+ 
+-            case kAsioBufferSizeChange:  JUCE_ASIO_LOG ("kAsioBufferSizeChange"); resetRequest(); return 1;
+-            case kAsioResetRequest:      JUCE_ASIO_LOG ("kAsioResetRequest");     resetRequest(); return 1;
+-            case kAsioResyncRequest:     JUCE_ASIO_LOG ("kAsioResyncRequest");    resetRequest(); return 1;
++            case kAsioBufferSizeChange:  resetRequest(); return 1;
++            case kAsioResetRequest:          resetRequest(); return 1;
++            case kAsioResyncRequest:        resetRequest(); return 1;
+             case kAsioLatenciesChanged:  JUCE_ASIO_LOG ("kAsioLatenciesChanged"); return 1;
+             case kAsioEngineVersion:     return 2;
+ 
+             case kAsioSupportsTimeInfo:
+             case kAsioSupportsTimeCode:  return 0;
+-            case kAsioOverload:          ++xruns; return 1;
++            case kAsioOverload:
++                if (xruns.load() < 0)
++                    xruns.store (1);
++                else
++                    ++xruns;
++                return 1;
+         }
+ 
+         return 0;
+@@ -1410,7 +1276,7 @@ private:
+     {
+         static ASIOTime* JUCE_ASIOCALLBACK bufferSwitchTimeInfoCallback (ASIOTime*, long index, long)
+         {
+-            if (auto* d = currentASIODev[deviceIndex])
++            if (auto* d = currentASIODev[deviceIndex].load())
+                 d->callback (index);
+ 
+             return {};
+@@ -1418,13 +1284,13 @@ private:
+ 
+         static void JUCE_ASIOCALLBACK bufferSwitchCallback (long index, long)
+         {
+-            if (auto* d = currentASIODev[deviceIndex])
++            if (auto* d = currentASIODev[deviceIndex].load())
+                 d->callback (index);
+         }
+ 
+         static long JUCE_ASIOCALLBACK asioMessagesCallback (long selector, long value, void*, double*)
+         {
+-            if (auto* d = currentASIODev[deviceIndex])
++            if (auto* d = currentASIODev[deviceIndex].load())
+                 return d->asioMessagesCallback (selector, value);
+ 
+             return {};
+@@ -1432,7 +1298,7 @@ private:
+ 
+         static void JUCE_ASIOCALLBACK sampleRateChangedCallback (ASIOSampleRate)
+         {
+-            if (auto* d = currentASIODev[deviceIndex])
++            if (auto* d = currentASIODev[deviceIndex].load())
+                 d->resetRequest();
+         }
+ 
+diff --git a/modules/juce_audio_processors/format_types/juce_VST3PluginFormat.cpp b/modules/juce_audio_processors/format_types/juce_VST3PluginFormat.cpp
+index 2b8ef4f..8c5615e 100644
+--- a/modules/juce_audio_processors/format_types/juce_VST3PluginFormat.cpp
++++ b/modules/juce_audio_processors/format_types/juce_VST3PluginFormat.cpp
+@@ -49,6 +49,9 @@ class VST3HostContextWithContextMenu : public VST3HostContextHeadless
+ public:
+     Vst::IContextMenu* PLUGIN_API createContextMenu (IPlugView*, const Vst::ParamID*) override
+     {
++        if (siofxInVst3Process)
++            return nullptr;
++
+         if (auto* p = getPlugin())
+         {
+             auto* result = new ContextMenu (*p);
+@@ -414,6 +417,9 @@ private:
+ 
+     tresult PLUGIN_API resizeView (IPlugView* incomingView, ViewRect* newSize) override
+     {
++        if (siofxInVst3Process)
++            return kResultFalse;
++
+         const ScopedValueSetter<bool> recursiveResizeSetter (recursiveResize, true);
+ 
+         if (incomingView != nullptr && newSize != nullptr && incomingView == view.get())
+diff --git a/modules/juce_audio_processors_headless/format_types/juce_VST3PluginFormatImpl.h b/modules/juce_audio_processors_headless/format_types/juce_VST3PluginFormatImpl.h
+index d903026..24ee0a2 100644
+--- a/modules/juce_audio_processors_headless/format_types/juce_VST3PluginFormatImpl.h
++++ b/modules/juce_audio_processors_headless/format_types/juce_VST3PluginFormatImpl.h
+@@ -141,6 +141,11 @@ public:
+             cache.set (index, value);
+     }
+ 
++    void pushFromAudioThread (Steinberg::int32 index, float value) noexcept
++    {
++        cache.set (index, value);
++    }
++
+     void start (Vst::IEditController& controllerIn)
+     {
+         controller = &controllerIn;
+@@ -553,6 +558,7 @@ class RunLoop {};
+ 
+ //==============================================================================
+ class VST3PluginInstanceHeadless;
++inline thread_local bool siofxInVst3Process = false;
+ 
+ struct VST3HostContextHeadless : public Vst::IComponentHandler,
+                                  public Vst::IComponentHandler2,
+@@ -565,7 +571,9 @@ struct VST3HostContextHeadless : public Vst::IComponentHandler,
+ {
+     VST3HostContextHeadless()
+     {
+-        appName = File::getSpecialLocation (File::currentApplicationFile).getFileNameWithoutExtension();
++        const auto name = File::getSpecialLocation (File::currentApplicationFile).getFileNameWithoutExtension();
++        Steinberg::String str (name.toUTF8());
++        str.copyTo (appName, 0, 127);
+     }
+ 
+     ~VST3HostContextHeadless() override = default;
+@@ -596,12 +604,18 @@ struct VST3HostContextHeadless : public Vst::IComponentHandler,
+ 
+     tresult PLUGIN_API startGroupEdit() override
+     {
++        if (siofxInVst3Process)
++            return kResultFalse;
++
+         jassertfalse;
+         return kResultFalse;
+     }
+ 
+     tresult PLUGIN_API finishGroupEdit() override
+     {
++        if (siofxInVst3Process)
++            return kResultFalse;
++
+         jassertfalse;
+         return kResultFalse;
+     }
+@@ -620,6 +634,9 @@ struct VST3HostContextHeadless : public Vst::IComponentHandler,
+ 
+     tresult PLUGIN_API executeMenuItem (Steinberg::int32) override
+     {
++        if (siofxInVst3Process)
++            return kResultFalse;
++
+         jassertfalse;
+         return kResultFalse;
+     }
+@@ -627,8 +644,7 @@ struct VST3HostContextHeadless : public Vst::IComponentHandler,
+     //==============================================================================
+     tresult PLUGIN_API getName (Vst::String128 name) override
+     {
+-        Steinberg::String str (appName.toUTF8());
+-        str.copyTo (name, 0, 127);
++        std::copy_n (appName, 128, name);
+         return kResultOk;
+     }
+ 
+@@ -636,6 +652,9 @@ struct VST3HostContextHeadless : public Vst::IComponentHandler,
+     {
+         *obj = nullptr;
+ 
++        if (siofxInVst3Process)
++            return kResultFalse;
++
+         if (! doUIDsMatch (cid, iidToCreate))
+         {
+             jassertfalse;
+@@ -661,6 +680,9 @@ struct VST3HostContextHeadless : public Vst::IComponentHandler,
+     //==============================================================================
+     tresult PLUGIN_API notifyUnitSelection (Vst::UnitID) override
+     {
++        if (siofxInVst3Process)
++            return kResultFalse;
++
+         jassertfalse;
+         return kResultFalse;
+     }
+@@ -693,7 +715,7 @@ private:
+     //==============================================================================
+     VST3PluginInstanceHeadless* plugin = nullptr;
+     Atomic<int> refCount { 1 };
+-    String appName;
++    Vst::String128 appName {};
+ 
+     ComponentRestarter componentRestarter { *this };
+ 
+@@ -1026,6 +1048,14 @@ struct DescriptionLister
+ 
+             PluginDescription desc;
+ 
++            // WaveShell can advertise hundreds of classes. Listing its factory
++            // avoids opening every DSP and leaves bus validation to instance load.
++            if (file.getFileName().startsWithIgnoreCase ("WaveShell"))
++            {
++                createPluginDescription (desc, file, companyName, name,
++                                         info, info2.get(), infoW.get(), 0, 0);
++            }
++            else
+             {
+                 VSTComSmartPtr<Vst::IComponent> component;
+ 
+@@ -1292,26 +1322,39 @@ private:
+ struct VST3ModuleHandle final
+ {
+ public:
+-    static VST3ModuleHandle create (const File& pluginFile, const PluginDescription& desc)
++    static VST3ModuleHandle create (const File& pluginFile, const PluginDescription& desc,
++                                    VST3HostContextHeadless& host)
+     {
+         VST3ModuleHandle result;
+         result.handle = RefCountedDllHandle::getHandle (pluginFile.getFullPathName());
+ 
+-        if (result.handle == nullptr)
++        auto factory = result.getPluginFactory();
++        if (factory == nullptr)
+             return {};
+ 
+-        auto factory = result.handle->getPluginFactory();
++        // A shell can rebuild its class list when the factory receives the host.
++        VSTComSmartPtr<IPluginFactory3> factory3;
++        if (factory3.loadFrom (factory.get()))
++            factory3->setHostContext (host.getFUnknown());
+ 
+-        if (factory == nullptr)
+-            return {};
++        for (int32 i = 0, count = factory->countClasses(); i < count; ++i)
++        {
++            PClassInfo info{};
++            if (factory->getClassInfo (i, &info) != kResultOk
++                || std::strcmp (info.category, kVstAudioEffectClass) != 0
++                || toString (info.name).trim() != desc.name)
++                continue;
+ 
+-        const auto numClasses = factory->countClasses();
+-        result.classIndex = findClassMatchingDescription (factory, desc);
++            const auto uniqueId = getHashForRange (getNormalisedTUID (info.cid));
++            const auto deprecatedUid = getHashForRange (info.cid);
++            if (uniqueId != desc.uniqueId && deprecatedUid != desc.deprecatedUid)
++                continue;
+ 
+-        if (result.classIndex == numClasses)
+-            return {};
++            result.selectedClass = info;
++            return result;
++        }
+ 
+-        return result;
++        return {};
+     }
+ 
+     VSTComSmartPtr<IPluginFactory> getPluginFactory() const
+@@ -1320,71 +1363,30 @@ public:
+     }
+ 
+     Steinberg::int32 getClassIndex() const
+-    {
+-        return classIndex;
+-    }
+-
+-    String getName() const
+     {
+         auto factory = getPluginFactory();
++        if (factory == nullptr || ! selectedClass.has_value())
++            return -1;
+ 
+-        if (factory == nullptr)
+-            return {};
+-
+-        PClassInfo info{};
+-        factory->getClassInfo (classIndex, &info);
+-
+-        return toString (info.name).trim();
+-    }
+-
+-    File getFile() const
+-    {
+-        return handle != nullptr ? handle->getFile() : File{};
+-    }
+-
+-    bool isValid() const
+-    {
+-        if (handle == nullptr)
+-            return false;
+-
+-        const auto factory = handle->getPluginFactory();
+-
+-        if (factory == nullptr)
+-            return false;
+-
+-        return isPositiveAndBelow (classIndex, factory->countClasses());
+-    }
+-
+-private:
+-    static Steinberg::int32 findClassMatchingDescription (VSTComSmartPtr<IPluginFactory> factory, const PluginDescription& desc)
+-    {
+-        const auto numClasses = factory->countClasses();
+-
+-        for (auto i = decltype (numClasses){}; i < numClasses; ++i)
++        for (int32 i = 0, count = factory->countClasses(); i < count; ++i)
+         {
+             PClassInfo info{};
+-            factory->getClassInfo (i, &info);
+-
+-            if (std::strcmp (info.category, kVstAudioEffectClass) != 0)
+-                continue;
+-
+-            const auto uniqueId = getHashForRange (getNormalisedTUID (info.cid));
+-            const auto deprecatedUid = getHashForRange (info.cid);
+-
+-            if (toString (info.name).trim() != desc.name)
+-                continue;
+-
+-            if (uniqueId != desc.uniqueId && deprecatedUid != desc.deprecatedUid)
+-                continue;
+-
+-            return i;
++            if (factory->getClassInfo (i, &info) == kResultOk
++                && doUIDsMatch (selectedClass->cid, info.cid))
++                return i;
+         }
+ 
+-        return numClasses;
++        return -1;
+     }
+ 
++    const PClassInfo& getClassInfo() const { return *selectedClass; }
++    String getName() const { return toString (getClassInfo().name).trim(); }
++    File getFile() const { return handle != nullptr ? handle->getFile() : File{}; }
++    bool isValid() const { return selectedClass.has_value(); }
++
++private:
+     RefCountedDllHandle::Ptr handle;
+-    Steinberg::int32 classIndex{};
++    std::optional<PClassInfo> selectedClass;
+ 
+     //==============================================================================
+     JUCE_LEAK_DETECTOR (VST3ModuleHandle)
+@@ -1556,15 +1558,13 @@ struct VST3ComponentHolder
+ 
+         const auto classIdx = module.getClassIndex();
+ 
+-        if (classIdx == factory->countClasses())
++        if (classIdx < 0)
+         {
+             jassertfalse;
+             return;
+         }
+ 
+-        PClassInfo info;
+-        [[maybe_unused]] bool success = (factory->getClassInfo (classIdx, &info) == kResultOk);
+-        jassert (success);
++        auto info = module.getClassInfo();
+ 
+         VSTComSmartPtr<IPluginFactory2> pf2;
+         VSTComSmartPtr<IPluginFactory3> pf3;
+@@ -1584,7 +1584,6 @@ struct VST3ComponentHolder
+ 
+         if (pf3.loadFrom (factory.get()))
+         {
+-            pf3->setHostContext (host->getFUnknown());
+             infoW.reset (new PClassInfoW());
+             pf3->getClassInfoUnicode (classIdx, infoW.get());
+         }
+@@ -1631,21 +1630,7 @@ struct VST3ComponentHolder
+         if (factory == nullptr)
+             return false;
+ 
+-        VSTComSmartPtr<IPluginFactory3> pf3;
+-        pf3.loadFrom (factory.get());
+-
+-        if (pf3 != nullptr)
+-            pf3->setHostContext (host->getFUnknown());
+-
+-        const auto classIdx = module.getClassIndex();
+-
+-        if (classIdx == factory->countClasses())
+-            return false;
+-
+-        PClassInfo info;
+-        if (factory->getClassInfo (classIdx, &info) != kResultOk)
+-            return false;
+-
++        auto info = module.getClassInfo();
+         if (! component.loadFrom (factory.get(), info.cid) || component == nullptr)
+             return false;
+ 
+@@ -2036,6 +2021,11 @@ public:
+                 sendValueChangedMessageToListeners (newValue);
+         }
+ 
++        void updateCacheFromAudioThread (float newValue) noexcept
++        {
++            pluginInstance.cachedParamValues.exchangeWithoutNotifying (vstParamIndex, newValue);
++        }
++
+         String getText (float value, int maximumLength) const override
+         {
+             MessageManagerLock lock;
+@@ -2320,7 +2310,9 @@ public:
+         setup.sampleRate            = newSampleRate;
+         setup.processMode           = isNonRealtime() ? kOffline : kRealtime;
+ 
+-        warnOnFailure (processor->setupProcessing (setup));
++        requiresRestart.store (false);
++        if (processor->setupProcessing (setup) != kResultOk)
++            throw std::runtime_error ("VST3 rejected the processing format");
+ 
+         holder->initialise();
+ 
+@@ -2332,13 +2324,15 @@ public:
+         auto* inData  = inArrangements .empty() ? &nullArrangement : inArrangements .data();
+         auto* outData = outArrangements.empty() ? &nullArrangement : outArrangements.data();
+ 
+-        warnOnFailure (processor->setBusArrangements (inData,  static_cast<int32> (inArrangements .size()),
+-                                                      outData, static_cast<int32> (outArrangements.size())));
++        if (processor->setBusArrangements (inData,  static_cast<int32> (inArrangements .size()),
++                                           outData, static_cast<int32> (outArrangements.size())) != kResultOk)
++            throw std::runtime_error ("VST3 rejected the bus layout");
+ 
+         const auto inArrActual  = getActualArrangements (true);
+         const auto outArrActual = getActualArrangements (false);
+ 
+-        jassert (inArrActual == inArrangements && outArrActual == outArrangements);
++        if (inArrActual != inArrangements || outArrActual != outArrangements)
++            throw std::runtime_error ("VST3 reported an unexpected bus layout");
+ 
+         // Needed for having the same sample rate in processBlock(); some plugins need this!
+         setRateAndBufferSizeDetails (newSampleRate, estimatedSamplesPerBlock);
+@@ -2357,12 +2351,18 @@ public:
+         inputBusMap .prepare (createChannelMappings (true));
+         outputBusMap.prepare (createChannelMappings (false));
+ 
+-        setStateForAllMidiBuses (true);
++        setStateForAllMidiBuses (false);
+ 
+-        warnOnFailure (holder->component->setActive (true));
+-        warnOnFailureIfImplemented (processor->setProcessing (true));
++        if (holder->component->setActive (true) != kResultOk)
++            throw std::runtime_error ("VST3 could not activate");
+ 
+         isActive = true;
++        const auto result = processor->setProcessing (true);
++        if (result != kResultOk && result != kNotImplemented)
++        {
++            deactivate();
++            throw std::runtime_error ("VST3 could not start processing");
++        }
+     }
+ 
+     void releaseResources() override
+@@ -2396,10 +2396,12 @@ public:
+     {
+         jassert (! isUsingDoublePrecision());
+ 
+-        const SpinLock::ScopedLockType processLock (processMutex);
+-
+-        if (isActive && processor != nullptr)
++        // SIOFx changes the active processor and its bus maps only with ASIO
++        // stopped. Plugin-initiated layout changes request a bypass instead.
++        if (isActive && processor != nullptr && ! requiresRestart.load())
+             processAudio (buffer, midiMessages, Vst::kSample32, false);
++        else if (buffer.getNumSamples() > 0)
++            buffer.setSample (0, 0, std::numeric_limits<float>::quiet_NaN());
+     }
+ 
+     void processBlock (AudioBuffer<double>& buffer, MidiBuffer& midiMessages) override
+@@ -2477,27 +2479,39 @@ public:
+         outputParameterChanges->clear();
+ 
+         associateWith (data, buffer);
+-        associateWith (data, midiMessages);
++        // SIOFx hosts audio effects and leaves the VST3 event buses disabled.
++        ignoreUnused (midiMessages);
+ 
+         cachedParamValues.ifSet ([&] (Steinberg::int32 index, float value)
+         {
+             inputParameterChanges->set (cachedParamValues.getParamID (index), value, 0);
+         });
+ 
+-        processor->process (data);
++        const auto processResult = [&]
++        {
++            const ScopedValueSetter<bool> guard (siofxInVst3Process, true);
++            return processor->process (data);
++        }();
++
++        if (processResult != kResultOk)
++        {
++            // The mono chain discards non-finite candidate output, retains its
++            // dry input and latches a fault. This avoids throwing on the RT path.
++            if (numSamples > 0)
++                buffer.setSample (0, 0, std::numeric_limits<FloatType>::quiet_NaN());
++            return;
++        }
+ 
+         outputParameterChanges->forEach ([&] (Steinberg::int32 vstParamIndex, Vst::ParamID id, float value)
+         {
+             // Send the parameter value from the processor to the editor
+-            parameterDispatcher.push (vstParamIndex, value);
++            parameterDispatcher.pushFromAudioThread (vstParamIndex, value);
+ 
+             // Update the host's parameter value
+             if (auto* param = getParameterForID (id))
+-                param->setValueWithoutUpdatingProcessor (value);
++                param->updateCacheFromAudioThread (value);
+         });
+ 
+-        midiMessages.clear();
+-        MidiEventList::toMidiBuffer (midiMessages, *midiOutputs);
+     }
+ 
+     //==============================================================================
+@@ -2996,6 +3010,7 @@ private:
+     Vst::ParamID programParameterID = (Vst::ParamID) -1;
+ 
+     std::map<Vst::ParamID, VST3Parameter*> idToParamMap;
++    std::atomic<bool> requiresRestart { false };
+     EditControllerParameterDispatcher parameterDispatcher;
+     StoredMidiMapping storedMidiMapping;
+     HostToClientParamQueue::NodeStorage hostToClientParamQueueStorage;
+@@ -3213,7 +3228,7 @@ private:
+ 
+     void setupIO()
+     {
+-        setStateForAllMidiBuses (true);
++        setStateForAllMidiBuses (false);
+ 
+         Vst::ProcessSetup setup;
+         setup.symbolicSampleSize   = Vst::kSample32;
+@@ -3447,6 +3462,9 @@ JUCE_END_IGNORE_DEPRECATION_WARNINGS
+ //==============================================================================
+ tresult VST3HostContextHeadless::beginEdit (Vst::ParamID paramID)
+ {
++    if (siofxInVst3Process)
++        return kResultFalse;
++
+     if (plugin == nullptr)
+         return kResultTrue;
+ 
+@@ -3461,6 +3479,9 @@ tresult VST3HostContextHeadless::beginEdit (Vst::ParamID paramID)
+ 
+ tresult VST3HostContextHeadless::performEdit (Vst::ParamID paramID, Vst::ParamValue valueNormalised)
+ {
++    if (siofxInVst3Process)
++        return kResultFalse;
++
+     if (plugin == nullptr)
+         return kResultTrue;
+ 
+@@ -3480,6 +3501,9 @@ tresult VST3HostContextHeadless::performEdit (Vst::ParamID paramID, Vst::ParamVa
+ 
+ tresult VST3HostContextHeadless::endEdit (Vst::ParamID paramID)
+ {
++    if (siofxInVst3Process)
++        return kResultFalse;
++
+     if (plugin == nullptr)
+         return kResultTrue;
+ 
+@@ -3494,6 +3518,13 @@ tresult VST3HostContextHeadless::endEdit (Vst::ParamID paramID)
+ 
+ tresult VST3HostContextHeadless::restartComponent (Steinberg::int32 flags)
+ {
++    if (siofxInVst3Process)
++    {
++        if (plugin != nullptr && (hasFlag (flags, Vst::kReloadComponent) || hasFlag (flags, Vst::kIoChanged)))
++            plugin->requiresRestart.store (true);
++        return kResultFalse;
++    }
++
+     // If you hit this, the plugin has requested a restart from a thread other than
+     // the UI thread. JUCE should be able to cope, but you should consider filing a bug
+     // report against the plugin.
+@@ -3505,6 +3536,9 @@ tresult VST3HostContextHeadless::restartComponent (Steinberg::int32 flags)
+ 
+ tresult PLUGIN_API VST3HostContextHeadless::setDirty (TBool needsSave)
+ {
++    if (siofxInVst3Process)
++        return kResultFalse;
++
+     if (needsSave)
+         plugin->updateHostDisplay (AudioPluginInstance::ChangeDetails{}.withNonParameterStateChanged (true));
+ 
+@@ -3519,27 +3553,13 @@ void VST3HostContextHeadless::restartComponentOnMessageThread (int32 flags)
+         return;
+     }
+ 
+-    if (hasFlag (flags, Vst::kReloadComponent))
+-        plugin->reset();
+-
+-    if (hasFlag (flags, Vst::kIoChanged))
+-    {
+-        auto sampleRate = plugin->getSampleRate();
+-        auto blockSize  = plugin->getBlockSize();
+-
+-        // Have to deactivate here, otherwise prepareToPlay might not pick up the new bus layouts
+-        plugin->releaseResources();
+-        plugin->prepareToPlay (sampleRate >= 8000 ? sampleRate : 44100.0,
+-        blockSize > 0 ? blockSize : 1024);
+-    }
++    if (hasFlag (flags, Vst::kReloadComponent) || hasFlag (flags, Vst::kIoChanged))
++        plugin->requiresRestart.store (true);
+ 
+     if (hasFlag (flags, Vst::kLatencyChanged))
+         if (plugin->processor != nullptr)
+             plugin->setLatencySamples (jmax (0, (int) plugin->processor->getLatencySamples()));
+ 
+-    if (hasFlag (flags, Vst::kMidiCCAssignmentChanged))
+-        plugin->updateMidiMappings();
+-
+     if (hasFlag (flags, Vst::kParamValuesChanged))
+         plugin->resetParameters();
+ 
+@@ -3553,6 +3573,9 @@ void VST3HostContextHeadless::restartComponentOnMessageThread (int32 flags)
+ //==============================================================================
+ tresult VST3HostContextHeadless::notifyProgramListChange (Vst::ProgramListID, Steinberg::int32)
+ {
++    if (siofxInVst3Process)
++        return kResultFalse;
++
+     if (plugin != nullptr)
+         plugin->syncProgramNames();
+ 
+@@ -3610,7 +3633,7 @@ static std::unique_ptr<AudioPluginInstance> createVST3Instance (VST3PluginFormat
+     const ScopedWorkingDirectory scope;
+     file.getParentDirectory().setAsCurrentWorkingDirectory();
+ 
+-    const auto module = VST3ModuleHandle::create (file, description);
++    const auto module = VST3ModuleHandle::create (file, description, *host);
+ 
+     if (! module.isValid())
+         return nullptr;
